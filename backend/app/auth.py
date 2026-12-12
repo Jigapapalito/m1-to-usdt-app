@@ -3,13 +3,13 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import os
 import secrets
-import smtplib
 import time
+import urllib.request
 
 from contextlib import contextmanager
-from email.message import EmailMessage
 
 import psycopg
 from psycopg.rows import dict_row
@@ -165,33 +165,39 @@ def require_admin(request: Request):
 
 
 def send_code(code: str):
-    host = os.getenv("SMTP_HOST", "").strip()
-    username = os.getenv("SMTP_USER", "").strip()
-    password = os.getenv("SMTP_PASSWORD", "")
-    sender = os.getenv("SMTP_FROM", "").strip()
-    port = int(os.getenv("SMTP_PORT", "587"))
+    api_key = os.getenv("RESEND_API_KEY", "").strip()
 
-    if not all([host, username, password, sender, ADMIN_EMAIL]):
+    if not api_key or not ADMIN_EMAIL:
         raise HTTPException(
             status_code=503,
             detail="Email delivery is not configured.",
         )
 
-    message = EmailMessage()
-    message["Subject"] = "M1 Admin Verification Code"
-    message["From"] = sender
-    message["To"] = ADMIN_EMAIL
-    message.set_content(
-        f"Your M1 administrator verification code is: {code}\n\n"
-        "This code expires in 10 minutes. "
-        "If you did not request it, ignore this email."
+    payload = {
+        "from": "M1 Admin <onboarding@resend.dev>",
+        "to": [ADMIN_EMAIL],
+        "subject": "M1 Admin Verification Code",
+        "text": (
+            f"Your M1 administrator verification code is: {code}\n\n"
+            "This code expires in 10 minutes. "
+            "If you did not request it, ignore this email."
+        ),
+    }
+
+    request = urllib.request.Request(
+        "https://api.resend.com/emails",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
     )
 
     try:
-        with smtplib.SMTP(host, port, timeout=20) as server:
-            server.starttls()
-            server.login(username, password)
-            server.send_message(message)
+        with urllib.request.urlopen(request, timeout=20) as response:
+            if response.status not in (200, 201):
+                raise RuntimeError("Email request failed.")
 
     except Exception:
         raise HTTPException(
