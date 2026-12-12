@@ -1,6 +1,4 @@
 
-
-
 from __future__ import annotations
 
 import hashlib
@@ -8,13 +6,13 @@ import hmac
 import os
 import secrets
 import smtplib
-import sqlite3
 import time
 
 from contextlib import contextmanager
 from email.message import EmailMessage
-from pathlib import Path
-from typing import Optional
+
+import psycopg
+from psycopg.rows import dict_row
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field
@@ -22,23 +20,30 @@ from pydantic import BaseModel, Field
 
 router = APIRouter()
 
-DB_PATH = Path(os.getenv("AUTH_DB_PATH", "admin_auth.sqlite3"))
-
+DATABASE_URL = os.getenv("AUTH_DATABASE_URL", "").strip()
 ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "").strip().lower()
 BOOTSTRAP_SECRET = os.getenv("BOOTSTRAP_SECRET", "")
 SESSION_SECRET = os.getenv("SESSION_SECRET", "")
 
 COOKIE_NAME = "m1_admin_session"
-OTP_TTL_SECONDS = 600
-SESSION_TTL_SECONDS = 8 * 60 * 60
+
+OTP_TTL = 600
+SESSION_TTL = 8 * 60 * 60
 MAX_FAILURES = 5
 LOCK_SECONDS = 15 * 60
+MAX_OTP_ATTEMPTS = 5
 
 
 @contextmanager
 def db():
-    connection = sqlite3.connect(DB_PATH)
-    connection.row_factory = sqlite3.Row
+    if not DATABASE_URL:
+        raise RuntimeError("AUTH_DATABASE_URL is not configured.")
+
+    connection = psycopg.connect(
+        DATABASE_URL,
+        row_factory=dict_row,
+    )
+
     try:
         yield connection
         connection.commit()
@@ -50,155 +55,149 @@ def db():
 
 
 def init():
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-
     with db() as connection:
         connection.execute("""
             CREATE TABLE IF NOT EXISTS admin (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                email TEXT NOT NULL,
+                id SMALLINT PRIMARY KEY CHECK (id = 1),
                 pin_salt TEXT NOT NULL,
                 pin_hash TEXT NOT NULL,
-                created_at INTEGER NOT NULL
+                created_at DOUBLE PRECISION NOT NULL
             )
         """)
 
         connection.execute("""
             CREATE TABLE IF NOT EXISTS challenges (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
+                id SMALLINT PRIMARY KEY CHECK (id = 1),
                 code_hash TEXT NOT NULL,
-                expires_at INTEGER NOT NULL,
+                expires_at DOUBLE PRECISION NOT NULL,
                 attempts INTEGER NOT NULL DEFAULT 0
             )
         """)
 
         connection.execute("""
             CREATE TABLE IF NOT EXISTS throttle (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
+                id SMALLINT PRIMARY KEY CHECK (id = 1),
                 failures INTEGER NOT NULL DEFAULT 0,
-                locked_until INTEGER NOT NULL DEFAULT 0
+                locked_until DOUBLE PRECISION NOT NULL DEFAULT 0
             )
         """)
 
         connection.execute("""
-            INSERT OR IGNORE INTO throttle (id, failures, locked_until)
+            INSERT INTO throttle (id, failures, locked_until)
             VALUES (1, 0, 0)
+            ON CONFLICT (id) DO NOTHING
         """)
 
 
 def configured():
-    if not ADMIN_EMAIL:
-        raise HTTPException(
-            status_code=503,
-            detail="ADMIN_EMAIL is not configured."
-        )
-
-    if not BOOTSTRAP_SECRET:
-        raise HTTPException(
-            status_code=503,
-            detail="BOOTSTRAP_SECRET is not configured."
-        )
-
-    if len(SESSION_SECRET.encode()) < 32:
-        raise HTTPException(
-            status_code=503,
-            detail="SESSION_SECRET must contain at least 32 bytes."
-        )
+    return (
+        bool(ADMIN_EMAIL)
+        and len(BOOTSTRAP_SECRET) >= 32
+        and len(SESSION_SECRET) >= 32
+    )
 
 
 def hash_pin(pin: str, salt: str) -> str:
-    result = hashlib.pbkdf2_hmac(
+    return hashlib.pbkdf2_hmac(
         "sha256",
         pin.encode(),
         bytes.fromhex(salt),
-        310_000
-    )
-    return result.hex()
+        310_000,
+    ).hex()
 
 
-def send_code(code: str):
-    host = os.getenv("SMTP_HOST", "")
-    user = os.getenv("SMTP_USER", "")
-    password = os.getenv("SMTP_PASSWORD", "")
-    sender = os.getenv("SMTP_FROM", "")
-    port = int(os.getenv("SMTP_PORT", "587"))
-
-    if not all([host, user, password, sender]):
-        raise HTTPException(
-            status_code=503,
-            detail="Email delivery is not configured."
-        )
-
-    message = EmailMessage()
-    message["Subject"] = "Your M1 Admin Verification Code"
-    message["From"] = sender
-    message["To"] = ADMIN_EMAIL
-    message.set_content(
-        f"Your M1 admin verification code is: {code}\n\n"
-        f"This code expires in 10 minutes. "
-        f"If you did not request it, ignore this email."
-    )
-
-    try:
-        with smtplib.SMTP(host, port, timeout=20) as server:
-            server.starttls()
-            server.login(user, password)
-            server.send_message(message)
-    except Exception:
-        raise HTTPException(
-            status_code=503,
-            detail="Unable to send verification email."
-        )
+def hash_code(code: str) -> str:
+    return hmac.new(
+        SESSION_SECRET.encode(),
+        code.encode(),
+        hashlib.sha256,
+    ).hexdigest()
 
 
-def make_session_token() -> str:
-    expires = int(time.time()) + SESSION_TTL_SECONDS
+def make_session() -> str:
+    expires = str(int(time.time()) + SESSION_TTL)
     nonce = secrets.token_urlsafe(24)
-    payload = f"{expires}.{nonce}"
+    message = f"{expires}.{nonce}"
 
     signature = hmac.new(
         SESSION_SECRET.encode(),
-        payload.encode(),
-        hashlib.sha256
+        message.encode(),
+        hashlib.sha256,
     ).hexdigest()
 
-    return f"{payload}.{signature}"
+    return f"{message}.{signature}"
 
 
-def valid_session(token: Optional[str]) -> bool:
-    if not token or len(SESSION_SECRET.encode()) < 32:
+def valid_session(token: str | None) -> bool:
+    if not token or not SESSION_SECRET:
         return False
 
     try:
         expires, nonce, signature = token.split(".", 2)
-        payload = f"{expires}.{nonce}"
+
+        if int(expires) < int(time.time()):
+            return False
+
+        message = f"{expires}.{nonce}"
 
         expected = hmac.new(
             SESSION_SECRET.encode(),
-            payload.encode(),
-            hashlib.sha256
+            message.encode(),
+            hashlib.sha256,
         ).hexdigest()
 
-        return (
-            int(expires) > int(time.time())
-            and hmac.compare_digest(signature, expected)
-        )
+        return hmac.compare_digest(signature, expected)
+
     except (ValueError, TypeError):
         return False
 
 
 def require_admin(request: Request):
-    configured()
-
     token = request.cookies.get(COOKIE_NAME)
 
     if not valid_session(token):
         raise HTTPException(
             status_code=401,
-            detail="Admin login required."
+            detail="Administrator login required.",
         )
 
     return True
+
+
+def send_code(code: str):
+    host = os.getenv("SMTP_HOST", "").strip()
+    username = os.getenv("SMTP_USER", "").strip()
+    password = os.getenv("SMTP_PASSWORD", "")
+    sender = os.getenv("SMTP_FROM", "").strip()
+    port = int(os.getenv("SMTP_PORT", "587"))
+
+    if not all([host, username, password, sender, ADMIN_EMAIL]):
+        raise HTTPException(
+            status_code=503,
+            detail="Email delivery is not configured.",
+        )
+
+    message = EmailMessage()
+    message["Subject"] = "M1 Admin Verification Code"
+    message["From"] = sender
+    message["To"] = ADMIN_EMAIL
+    message.set_content(
+        f"Your M1 administrator verification code is: {code}\n\n"
+        "This code expires in 10 minutes. "
+        "If you did not request it, ignore this email."
+    )
+
+    try:
+        with smtplib.SMTP(host, port, timeout=20) as server:
+            server.starttls()
+            server.login(username, password)
+            server.send_message(message)
+
+    except Exception:
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to send verification email.",
+        )
 
 
 class PinRequest(BaseModel):
@@ -212,23 +211,27 @@ class VerifyRequest(BaseModel):
 @router.post("/auth/enroll")
 def enroll(
     data: PinRequest,
-    x_bootstrap_secret: str = Header(default="")
+    x_bootstrap_secret: str = Header(default=""),
 ):
-    configured()
+    if not configured():
+        raise HTTPException(
+            status_code=503,
+            detail="Authentication configuration is incomplete.",
+        )
 
     if not hmac.compare_digest(
         x_bootstrap_secret,
-        BOOTSTRAP_SECRET
+        BOOTSTRAP_SECRET,
     ):
         raise HTTPException(
             status_code=403,
-            detail="Invalid bootstrap authorization."
+            detail="Invalid bootstrap authorization.",
         )
 
     if not data.pin.isdigit():
         raise HTTPException(
             status_code=400,
-            detail="PIN must contain digits only."
+            detail="PIN must contain digits only.",
         )
 
     salt = secrets.token_hex(16)
@@ -242,16 +245,15 @@ def enroll(
         if existing:
             raise HTTPException(
                 status_code=409,
-                detail="Admin account has already been enrolled."
+                detail="Administrator is already enrolled.",
             )
 
         connection.execute(
             """
-            INSERT INTO admin
-            (id, email, pin_salt, pin_hash, created_at)
-            VALUES (1, ?, ?, ?, ?)
+            INSERT INTO admin (id, pin_salt, pin_hash, created_at)
+            VALUES (1, %s, %s, %s)
             """,
-            (ADMIN_EMAIL, salt, pin_hash, int(time.time()))
+            (salt, pin_hash, time.time()),
         )
 
     return {"status": "ADMIN_ENROLLED"}
@@ -259,11 +261,15 @@ def enroll(
 
 @router.post("/auth/login")
 def login(data: PinRequest):
-    configured()
+    if not configured():
+        raise HTTPException(
+            status_code=503,
+            detail="Authentication configuration is incomplete.",
+        )
 
-    now = int(time.time())
-    locked = False
-    valid = False
+    now = time.time()
+    login_error = None
+    code = None
 
     with db() as connection:
         throttle = connection.execute(
@@ -271,67 +277,85 @@ def login(data: PinRequest):
         ).fetchone()
 
         if throttle and throttle["locked_until"] > now:
-            locked = True
+            login_error = (
+                429,
+                "Login temporarily locked. Try again later.",
+            )
         else:
             admin = connection.execute(
                 "SELECT pin_salt, pin_hash FROM admin WHERE id = 1"
             ).fetchone()
 
-            if admin:
-                attempted_hash = hash_pin(
-                    data.pin,
-                    admin["pin_salt"]
-                )
-
-                valid = hmac.compare_digest(
-                    attempted_hash,
-                    admin["pin_hash"]
-                )
-
-            if valid:
-                connection.execute(
-                    "UPDATE throttle SET failures = 0, locked_until = 0 WHERE id = 1"
+            if not admin:
+                login_error = (
+                    401,
+                    "Administrator has not enrolled.",
                 )
             else:
-                failures = (throttle["failures"] if throttle else 0) + 1
-                locked_until = (
-                    now + LOCK_SECONDS
-                    if failures >= MAX_FAILURES
-                    else 0
-                )
+                valid = False
 
-                connection.execute(
-                    """
-                    UPDATE throttle
-                    SET failures = ?, locked_until = ?
-                    WHERE id = 1
-                    """,
-                    (failures, locked_until)
-                )
+                if data.pin.isdigit():
+                    submitted_hash = hash_pin(
+                        data.pin,
+                        admin["pin_salt"],
+                    )
+                    valid = hmac.compare_digest(
+                        submitted_hash,
+                        admin["pin_hash"],
+                    )
 
-    if locked:
+                if not valid:
+                    failures = (
+                        throttle["failures"] if throttle else 0
+                    ) + 1
+
+                    locked_until = (
+                        now + LOCK_SECONDS
+                        if failures >= MAX_FAILURES
+                        else 0
+                    )
+
+                    connection.execute(
+                        """
+                        UPDATE throttle
+                        SET failures = %s, locked_until = %s
+                        WHERE id = 1
+                        """,
+                        (failures, locked_until),
+                    )
+
+                    login_error = (
+                        401,
+                        "Incorrect PIN.",
+                    )
+                else:
+                    connection.execute(
+                        """
+                        UPDATE throttle
+                        SET failures = 0, locked_until = 0
+                        WHERE id = 1
+                        """
+                    )
+
+                    code = f"{secrets.randbelow(1_000_000):06d}"
+
+                    connection.execute(
+                        """
+                        INSERT INTO challenges
+                            (id, code_hash, expires_at, attempts)
+                        VALUES (1, %s, %s, 0)
+                        ON CONFLICT (id) DO UPDATE SET
+                            code_hash = EXCLUDED.code_hash,
+                            expires_at = EXCLUDED.expires_at,
+                            attempts = 0
+                        """,
+                        (hash_code(code), now + OTP_TTL),
+                    )
+
+    if login_error:
         raise HTTPException(
-            status_code=429,
-            detail="Too many attempts. Please try again later."
-        )
-
-    if not valid:
-        raise HTTPException(
-            status_code=401,
-            detail="Incorrect PIN."
-        )
-
-    code = f"{secrets.randbelow(1_000_000):06d}"
-    code_hash = hashlib.sha256(code.encode()).hexdigest()
-
-    with db() as connection:
-        connection.execute(
-            """
-            INSERT OR REPLACE INTO challenges
-            (id, code_hash, expires_at, attempts)
-            VALUES (1, ?, ?, 0)
-            """,
-            (code_hash, now + OTP_TTL_SECONDS)
+            status_code=login_error[0],
+            detail=login_error[1],
         )
 
     send_code(code)
@@ -341,75 +365,96 @@ def login(data: PinRequest):
 
 @router.post("/auth/verify")
 def verify(data: VerifyRequest, response: Response):
-    configured()
+    if not configured():
+        raise HTTPException(
+            status_code=503,
+            detail="Authentication configuration is incomplete.",
+        )
 
-    now = int(time.time())
-    accepted = False
-    failure = None
-
-    attempted_hash = hashlib.sha256(
-        data.code.encode()
-    ).hexdigest()
+    verification_error = None
 
     with db() as connection:
         challenge = connection.execute(
-            "SELECT code_hash, expires_at, attempts FROM challenges WHERE id = 1"
+            """
+            SELECT code_hash, expires_at, attempts
+            FROM challenges
+            WHERE id = 1
+            """
         ).fetchone()
 
         if not challenge:
-            failure = "No active verification request."
+            verification_error = (
+                401,
+                "No active verification request.",
+            )
 
-        elif challenge["expires_at"] < now:
+        elif challenge["expires_at"] < time.time():
             connection.execute(
                 "DELETE FROM challenges WHERE id = 1"
             )
-            failure = "Verification code has expired."
+            verification_error = (
+                401,
+                "Verification code has expired.",
+            )
 
-        elif challenge["attempts"] >= 5:
+        elif challenge["attempts"] >= MAX_OTP_ATTEMPTS:
             connection.execute(
                 "DELETE FROM challenges WHERE id = 1"
             )
-            failure = "Too many verification attempts."
-
-        elif hmac.compare_digest(
-            attempted_hash,
-            challenge["code_hash"]
-        ):
-            connection.execute(
-                "DELETE FROM challenges WHERE id = 1"
+            verification_error = (
+                429,
+                "Too many verification attempts.",
             )
-            accepted = True
 
         else:
-            connection.execute(
-                "UPDATE challenges SET attempts = attempts + 1 WHERE id = 1"
-            )
-            failure = "Incorrect verification code."
+            submitted_hash = hash_code(data.code)
 
-    if not accepted:
+            if not hmac.compare_digest(
+                submitted_hash,
+                challenge["code_hash"],
+            ):
+                connection.execute(
+                    """
+                    UPDATE challenges
+                    SET attempts = attempts + 1
+                    WHERE id = 1
+                    """
+                )
+                verification_error = (
+                    401,
+                    "Incorrect verification code.",
+                )
+            else:
+                connection.execute(
+                    "DELETE FROM challenges WHERE id = 1"
+                )
+
+    if verification_error:
         raise HTTPException(
-            status_code=401,
-            detail=failure
+            status_code=verification_error[0],
+            detail=verification_error[1],
         )
 
     response.set_cookie(
         key=COOKIE_NAME,
-        value=make_session_token(),
+        value=make_session(),
+        max_age=SESSION_TTL,
         httponly=True,
         secure=True,
-        samesite="strict",
-        max_age=SESSION_TTL_SECONDS,
-        path="/"
+        samesite="lax",
+        path="/",
     )
 
-    return {"status": "SIGNED_IN"}
+    return {"status": "AUTHENTICATED"}
 
 
 @router.get("/auth/me")
-def me(_: bool = __import__("fastapi").Depends(require_admin)):
+def me(request: Request):
+    require_admin(request)
+
     return {
-        "status": "AUTHENTICATED",
-        "email": ADMIN_EMAIL
+        "authenticated": True,
+        "email": ADMIN_EMAIL,
     }
 
 
@@ -420,10 +465,10 @@ def logout(response: Response):
         path="/",
         secure=True,
         httponly=True,
-        samesite="strict"
+        samesite="lax",
     )
 
-    return {"status": "SIGNED_OUT"}
+    return {"status": "LOGGED_OUT"}
 
 
 init()
