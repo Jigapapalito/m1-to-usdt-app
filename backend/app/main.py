@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Depends
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
 
 from app.auth import router as auth_router, require_admin
@@ -31,7 +32,12 @@ app = FastAPI(
 )
 
 app.include_router(auth_router)
-
+@app.get("/dashboard")
+def serve_dashboard(
+    _: bool = Depends(require_admin),
+):
+    dashboard_file = Path(__file__).resolve().parents[2] / "index.html"
+    return FileResponse(dashboard_file)
 TRON_ADDRESS_RE = re.compile(r"^T[1-9A-HJ-NP-Za-km-z]{33}$")
 
 
